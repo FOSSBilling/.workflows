@@ -25,6 +25,7 @@ on:
 jobs:
   sync:
     name: Update Preview Comment
+    # Inherit the caller's PR scope so callers can opt in to comments.
     runs-on: ubuntu-slim
     timeout-minutes: 10
     concurrency:

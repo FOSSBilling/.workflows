@@ -254,7 +254,8 @@ jobs:
             def https_url: select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"));
             select(.type == "preview" and .preview_name == $name)
             | (.preview_urls[0] | https_url) as $url
-            | [$url, (.deployment_urls[0] | https_url // "")] | @tsv' <<< "$result")
+            | [$url, ((.deployment_urls[0] | https_url) // (.preview_url | https_url) // "")]
+            | @tsv' <<< "$result")
           IFS=$'\t' read -r url deployment_url <<< "$urls"
           printf 'url=%s\ndeployment-url=%s\n' "$url" "$deployment_url" >> "$GITHUB_OUTPUT"
           printf '[Open the approved fork preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
