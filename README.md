@@ -5,6 +5,7 @@ Reusable GitHub Actions workflows for the [FOSSBilling](https://fossbilling.org/
 | Workflow | Purpose |
 | --- | --- |
 | [`cloudflare-workers.yml`](.github/workflows/cloudflare-workers.yml) | Deploys Workers with `cf`, updates PR preview comments, and removes branch previews. |
+| [`cloudflare-preview-comment.yml`](.github/workflows/cloudflare-preview-comment.yml) | Syncs existing branch previews when a same-repository PR opens or changes. |
 | [`cloudflare-fork-preview.yml`](.github/workflows/cloudflare-fork-preview.yml) | Deploys fork previews after GitHub approval. |
 | [`cloudflare-fork-preview-cleanup.yml`](.github/workflows/cloudflare-fork-preview-cleanup.yml) | Removes previews for closed fork PRs on a schedule. |
 
