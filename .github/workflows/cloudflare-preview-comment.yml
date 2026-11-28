@@ -8,6 +8,7 @@ on:
       build-workflow:
         type: string
       preview-artifact-name:
+        default: preview-links
         type: string
       pr-base-branch:
         type: string
@@ -20,6 +21,8 @@ on:
       fork-preview-url:
         type: string
       fork-deployment-url:
+        type: string
+      fork-deployed-at:
         type: string
 
 jobs:
@@ -122,6 +125,7 @@ jobs:
           FORK_DEPLOYMENT_RESULT: ${{ inputs.fork-deployment-result }}
           FORK_PREVIEW_URL: ${{ inputs.fork-preview-url }}
           FORK_DEPLOYMENT_URL: ${{ inputs.fork-deployment-url }}
+          FORK_DEPLOYED_AT: ${{ inputs.fork-deployed-at }}
           PR_BASE_BRANCH: ${{ inputs.pr-base-branch }}
           WORKER_NAME: ${{ inputs.worker-name }}
         with:
@@ -144,7 +148,7 @@ jobs:
               deploymentResult: process.env.FORK_DEPLOYMENT_RESULT,
               // The fork deployment runs once, even if this comment job is rerun.
               attempt: 1,
-              updatedAt: new Date().toISOString(),
+              updatedAt: process.env.FORK_DEPLOYED_AT || new Date().toISOString(),
             } : JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'preview-links/preview-links.json'), 'utf8'));
             if (!fork && links.sha !== process.env.PREVIEW_SHA) throw new Error('Preview commit does not match the build');
             if (links.comment === false) return;
@@ -206,12 +210,19 @@ jobs:
               const comments = await github.paginate(github.rest.issues.listComments, {
                 ...context.repo, issue_number, per_page: 100,
               });
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+              if (pr.state !== 'open' || pr.base.ref !== base ||
+                  pr.head.repo?.id !== (fork ? run.head_repository.id : repository.id) ||
+                  (fork && (pr.base.repo.id !== repository.id || pr.head.ref !== run.head_branch))) continue;
+              // An approved upload can finish after the fork advances. Keep that deployment in the history.
+              if (pr.head.sha !== links.sha && !(fork && success)) continue;
+
               const existing = comments.find(comment =>
                 comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker)
               );
               const previous = existing?.body || '';
               const rows = previous.split('\n').filter(line => line.startsWith('| **Build:**') && line.endsWith(' |') &&
-                (!fork || !line.includes(waitingStatus) || line.includes(`${repoUrl}/commit/${links.sha})`)));
+                (!fork || !line.includes(waitingStatus) || line.includes(`${repoUrl}/commit/${pr.head.sha})`)));
               // Preserve the previous build when migrating from the original bullet-list comment.
               const legacyBuild = previous.match(/^- \[This build\]\((https:\/\/[^)\s]+)\) · commit `([a-f0-9]{7,40})`$/m);
               const legacyRun = previous.match(/^- \[CI run and job summaries\]\((https:\/\/[^)\s]+)\)$/m);
@@ -262,11 +273,6 @@ jobs:
                 body = render();
               }
               if (previous === body) continue;
-              // Recheck after reading comments, immediately before writing.
-              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
-              if (pr.state !== 'open' || pr.base.ref !== base || pr.head.sha !== links.sha ||
-                  pr.head.repo?.id !== (fork ? run.head_repository.id : repository.id) ||
-                  (fork && (pr.base.repo.id !== repository.id || pr.head.ref !== run.head_branch))) continue;
               if (existing) {
                 await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
               } else {

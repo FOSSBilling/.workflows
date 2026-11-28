@@ -88,6 +88,7 @@ jobs:
     outputs:
       url: ${{ steps.deploy.outputs.url }}
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
+      deployed-at: ${{ steps.deploy.outputs.deployed-at }}
     steps:
       - name: Checkout Default Branch
         uses: actions/checkout@v7.0.1
@@ -258,6 +259,7 @@ jobs:
             | @tsv' <<< "$result")
           IFS=$'\t' read -r url deployment_url <<< "$urls"
           printf 'url=%s\ndeployment-url=%s\n' "$url" "$deployment_url" >> "$GITHUB_OUTPUT"
+          printf 'deployed-at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" >> "$GITHUB_OUTPUT"
           printf '[Open the approved fork preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
   request-comment:
@@ -281,3 +283,4 @@ jobs:
       fork-deployment-result: ${{ needs.deploy.result }}
       fork-preview-url: ${{ needs.deploy.outputs.url }}
       fork-deployment-url: ${{ needs.deploy.outputs.deployment-url }}
+      fork-deployed-at: ${{ needs.deploy.outputs.deployed-at }}
