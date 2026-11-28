@@ -210,19 +210,11 @@ jobs:
               const comments = await github.paginate(github.rest.issues.listComments, {
                 ...context.repo, issue_number, per_page: 100,
               });
-              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
-              if (pr.state !== 'open' || pr.base.ref !== base ||
-                  pr.head.repo?.id !== (fork ? run.head_repository.id : repository.id) ||
-                  (fork && (pr.base.repo.id !== repository.id || pr.head.ref !== run.head_branch))) continue;
-              // An approved upload can finish after the fork advances. Keep that deployment in the history.
-              if (pr.head.sha !== links.sha && !(fork && success)) continue;
-
               const existing = comments.find(comment =>
                 comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker)
               );
               const previous = existing?.body || '';
-              const rows = previous.split('\n').filter(line => line.startsWith('| **Build:**') && line.endsWith(' |') &&
-                (!fork || !line.includes(waitingStatus) || line.includes(`${repoUrl}/commit/${pr.head.sha})`)));
+              let rows = previous.split('\n').filter(line => line.startsWith('| **Build:**') && line.endsWith(' |'));
               // Preserve the previous build when migrating from the original bullet-list comment.
               const legacyBuild = previous.match(/^- \[This build\]\((https:\/\/[^)\s]+)\) · commit `([a-f0-9]{7,40})`$/m);
               const legacyRun = previous.match(/^- \[CI run and job summaries\]\((https:\/\/[^)\s]+)\)$/m);
@@ -265,6 +257,17 @@ jobs:
                 ...rows,
                 ...(omitted ? ['', omittedNotice] : []),
               ].join('\n');
+
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+              if (pr.state !== 'open' || pr.base.ref !== base ||
+                  pr.head.repo?.id !== (fork ? run.head_repository.id : repository.id) ||
+                  (fork && (pr.base.repo.id !== repository.id || pr.head.ref !== run.head_branch))) continue;
+              // An approved upload can finish after the fork advances. Keep that deployment in the history.
+              if (pr.head.sha !== links.sha && !(fork && success)) continue;
+              if (fork) {
+                const currentCommit = `${repoUrl}/commit/${pr.head.sha})`;
+                rows = rows.filter(row => !row.includes(waitingStatus) || row.includes(currentCommit));
+              }
               let body = render();
               // Keep the latest builds within GitHub's comment size limit.
               while (body.length > 60000 && rows.length > 1) {
