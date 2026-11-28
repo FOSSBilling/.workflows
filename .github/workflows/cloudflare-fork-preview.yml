@@ -7,6 +7,10 @@ on:
         description: Filename of the workflow that uploads the fork preview artifact.
         required: true
         type: string
+      pr-comment:
+        description: Update the PR with its approved preview URL; requires pull-requests write.
+        default: false
+        type: boolean
     secrets:
       CLOUDFLARE_ACCOUNT_ID:
         required: true
@@ -80,6 +84,8 @@ jobs:
       queue: max
     environment:
       name: fork-preview
+      url: ${{ steps.deploy.outputs.url }}
+    outputs:
       url: ${{ steps.deploy.outputs.url }}
     steps:
       - name: Checkout Default Branch
@@ -248,3 +254,54 @@ jobs:
             | select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"))' <<< "$result")
           printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
           printf '[Open the approved fork preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+
+  comment:
+    name: Sync Fork Preview Comment
+    needs: [prepare, deploy]
+    if: inputs.pr-comment && needs.deploy.outputs.url != ''
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    # Inherit pull-requests: write from the caller. Deploy and prepare reduce it to read.
+    concurrency:
+      group: fork-preview-comment-${{ needs.prepare.outputs.pr-number }}
+      cancel-in-progress: false
+    steps:
+      - name: Update PR Comment
+        uses: actions/github-script@v9.0.0
+        env:
+          PR_NUMBER: ${{ needs.prepare.outputs.pr-number }}
+          PREVIEW_URL: ${{ needs.deploy.outputs.url }}
+        with:
+          script: |
+            const { repository, workflow_run: run } = context.payload;
+            const issue_number = Number(process.env.PR_NUMBER);
+            const url = process.env.PREVIEW_URL;
+            const { head_sha: sha } = run;
+            const repoUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
+            const marker = '<!-- cloudflare-preview -->';
+            const body = [
+              marker,
+              '## Deploying Preview to Cloudflare',
+              '',
+              `### Preview URL: [${url}](${url}) (commit [\`${sha.slice(0, 7)}\`](${repoUrl}/commit/${sha}))`,
+              '',
+              `**Deployment:** Success ✅ · [View logs ↗](${repoUrl}/actions/runs/${context.runId})`,
+            ].join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number, per_page: 100,
+            });
+            const existing = comments.find(comment =>
+              comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker)
+            );
+            if (existing?.body === body) return;
+
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+            if (pr.state !== 'open' || pr.base.ref !== repository.default_branch ||
+                pr.base.repo.id !== repository.id || pr.head.repo?.id !== run.head_repository?.id ||
+                pr.head.ref !== run.head_branch || pr.head.sha !== sha) return;
+
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+            }
