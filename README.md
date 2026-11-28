@@ -39,7 +39,7 @@ See the workflow files for their inputs and outputs. Wrangler callers can keep t
 
 Build the exact fork PR head in `pull_request` CI and upload `.cloudflare/output/` as `fork-preview-${{ github.run_attempt }}` with `include-hidden-files: true`. Call `cloudflare-fork-preview.yml` on completed `workflow_run` events with the CI filename as `build-workflow`. Grant the caller `actions: read`, `contents: read`, and `pull-requests: read`.
 
-Set required reviewers on the `fork-preview` environment and pass the existing `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the caller. GitHub shows the preview URL on the deployment. The workflow reads deployment settings from the default branch’s Node-loadable `cloudflare.config.ts` and npm lockfile. Configure test bindings and secrets in Cloudflare Previews Base for previews that run Worker code.
+Set required reviewers on the `fork-preview` environment and pass the existing `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the caller. A newer eligible build replaces the pending approval for the same PR. Approved uploads run one at a time, and the deploy job links to the preview in its summary. The workflow reads deployment settings from the default branch’s Node-loadable `cloudflare.config.ts` and npm lockfile. Configure test bindings and secrets in Cloudflare Previews Base for previews that run Worker code.
 
 To show approval requests and deployment history on the PR, set `pr-comment: true` and grant the caller `pull-requests: write`. The comment links to the approval run, the latest live preview, and individual deployments as they become available.
 

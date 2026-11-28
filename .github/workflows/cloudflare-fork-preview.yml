@@ -46,14 +46,6 @@ jobs:
                 context.ref !== `refs/heads/${repository.default_branch}` ||
                 !fork?.owner?.login || fork.id === repository.id || !run.head_branch) return;
 
-            const prs = await github.paginate(github.rest.pulls.list, {
-              ...context.repo, state: 'open', base: repository.default_branch,
-              head: `${fork.owner.login}:${run.head_branch}`, per_page: 100,
-            });
-            const matches = prs.filter(pr => pr.head.repo?.id === fork.id &&
-              pr.head.ref === run.head_branch && pr.head.sha === run.head_sha);
-            if (matches.length !== 1) return;
-
             const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
               ...context.repo, run_id: run.id, per_page: 100,
             });
@@ -63,16 +55,49 @@ jobs:
             if (builds.length !== 1) return;
             const [artifact] = builds;
 
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', base: repository.default_branch,
+              head: `${fork.owner.login}:${run.head_branch}`, per_page: 100,
+            });
+            const matches = prs.filter(pr => pr.head.repo?.id === fork.id &&
+              pr.head.ref === run.head_branch && pr.head.sha === run.head_sha);
+            if (matches.length !== 1) return;
+
             const [pr] = matches;
             core.setOutput('pr-number', pr.number);
             core.setOutput('artifact-id', artifact.id);
             await core.summary.addLink(`Review PR #${pr.number}`, pr.html_url).addBreak()
               .addLink(`Successful CI for ${run.head_sha}`, run.html_url).write();
 
-  deploy:
-    name: 'Preview PR #${{ needs.prepare.outputs.pr-number }} at ${{ github.event.workflow_run.head_sha }}'
+  approval:
+    name: 'Approve Preview PR #${{ needs.prepare.outputs.pr-number }} at ${{ github.event.workflow_run.head_sha }}'
     needs: prepare
     if: needs.prepare.outputs.artifact-id != '' && github.run_attempt == 1
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    concurrency:
+      group: fork-preview-approval-${{ needs.prepare.outputs.pr-number }}
+      cancel-in-progress: true
+    environment: fork-preview
+    steps:
+      - name: Verify Approval
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const { data: reviews } = await github.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals', {
+              ...context.repo, run_id: context.runId,
+            });
+            const reviewed = reviews.some(review => review.state === 'approved' &&
+              review.user?.type === 'User' &&
+              review.environments.some(environment => environment.name === 'fork-preview'));
+            if (!reviewed) throw new Error('Approve this deployment through GitHub as a configured reviewer.');
+
+  deploy:
+    name: 'Deploy Preview PR #${{ needs.prepare.outputs.pr-number }} at ${{ github.event.workflow_run.head_sha }}'
+    needs: [prepare, approval]
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -80,11 +105,9 @@ jobs:
       contents: read
       pull-requests: read
     concurrency:
+      # Approval can be superseded while an upload for this PR finishes.
       group: fork-preview-${{ needs.prepare.outputs.pr-number }}
       queue: max
-    environment:
-      name: fork-preview
-      url: ${{ steps.deploy.outputs.url }}
     outputs:
       url: ${{ steps.deploy.outputs.url }}
       deployment-url: ${{ steps.deploy.outputs.deployment-url }}
@@ -208,7 +231,7 @@ jobs:
           worker_config.write_text(json.dumps(config))
           PY
 
-      - name: Verify Approval and PR Head
+      - name: Verify PR Head
         uses: actions/github-script@v9.0.0
         env:
           PR_NUMBER: ${{ needs.prepare.outputs.pr-number }}
@@ -223,13 +246,6 @@ jobs:
                 pr.head.ref !== run.head_branch || pr.head.sha !== run.head_sha) {
               throw new Error('The approved preview no longer matches the current open fork PR');
             }
-            const { data: reviews } = await github.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals', {
-              ...context.repo, run_id: context.runId,
-            });
-            const reviewed = reviews.some(review => review.state === 'approved' &&
-              review.user?.type === 'User' &&
-              review.environments.some(environment => environment.name === 'fork-preview'));
-            if (!reviewed) throw new Error('Approve this deployment through GitHub as a configured reviewer.');
 
       - name: Deploy Fork Preview
         id: deploy
@@ -273,14 +289,14 @@ jobs:
 
   comment:
     name: Sync Fork Preview Comment
-    needs: [prepare, deploy, request-comment]
+    needs: [prepare, approval, deploy, request-comment]
     if: >-
       always() && inputs.pr-comment && needs.prepare.outputs.artifact-id != '' &&
-      needs.deploy.result != 'skipped'
+      (needs.deploy.result != 'skipped' || needs.approval.result == 'failure' || needs.approval.result == 'cancelled')
     uses: ./.github/workflows/cloudflare-preview-comment.yml
     with:
       fork-pr-number: ${{ needs.prepare.outputs.pr-number }}
-      fork-deployment-result: ${{ needs.deploy.result }}
+      fork-deployment-result: ${{ needs.deploy.result == 'skipped' && needs.approval.result || needs.deploy.result }}
       fork-preview-url: ${{ needs.deploy.outputs.url }}
       fork-deployment-url: ${{ needs.deploy.outputs.deployment-url }}
       fork-deployed-at: ${{ needs.deploy.outputs.deployed-at }}
