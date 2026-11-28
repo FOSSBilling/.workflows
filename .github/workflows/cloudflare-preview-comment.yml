@@ -3,8 +3,6 @@ name: Cloudflare Preview Comment
 on:
   workflow_call:
     inputs:
-      operation:
-        type: string
       recorded-artifact-id:
         type: string
       build-workflow:
@@ -42,7 +40,6 @@ jobs:
         uses: actions/github-script@v9.0.0
         env:
           RECORDED_ARTIFACT_ID: ${{ inputs.recorded-artifact-id }}
-          OPERATION: ${{ inputs.operation }}
           BUILD_WORKFLOW: ${{ inputs.build-workflow }}
           PREVIEW_ARTIFACT_NAME: ${{ inputs.preview-artifact-name }}
           PR_BASE_BRANCH: ${{ inputs.pr-base-branch }}
@@ -58,7 +55,7 @@ jobs:
               core.setOutput('sha', sha);
               core.setOutput('prs', JSON.stringify(numbers));
             };
-            if (process.env.OPERATION === 'deploy') {
+            if (context.eventName === 'push') {
               const artifactId = process.env.RECORDED_ARTIFACT_ID;
               if (!artifactId) throw new Error('Preview metadata artifact is missing');
               if (!context.ref.startsWith('refs/heads/')) return;

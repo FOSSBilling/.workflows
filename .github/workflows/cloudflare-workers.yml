@@ -455,7 +455,6 @@ jobs:
       (inputs.operation == 'sync-pr-comment' || (needs.preview.result == 'success' && inputs.pr-comment))
     uses: ./.github/workflows/cloudflare-preview-comment.yml
     with:
-      operation: ${{ inputs.operation }}
       recorded-artifact-id: ${{ needs.preview.outputs.artifact-id }}
       build-workflow: ${{ inputs.build-workflow }}
       preview-artifact-name: ${{ inputs.preview-artifact-name }}

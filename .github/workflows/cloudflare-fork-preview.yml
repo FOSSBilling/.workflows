@@ -250,12 +250,12 @@ jobs:
 
           result=$(GITHUB_SHA="$APPROVED_HEAD_SHA" \
             npx --yes --ignore-scripts "cf@$CF_VERSION" previews deploy --prebuilt --preview-name "$PREVIEW_NAME")
-          url=$(jq -er --arg name "$PREVIEW_NAME" '
-            select(.type == "preview" and .preview_name == $name) | .preview_urls[0]
-            | select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"))' <<< "$result")
-          deployment_url=$(jq -r --arg name "$PREVIEW_NAME" '
-            select(.type == "preview" and .preview_name == $name) | .deployment_urls[0]
-            | select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"))' <<< "$result")
+          urls=$(jq -er --arg name "$PREVIEW_NAME" '
+            def https_url: select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"));
+            select(.type == "preview" and .preview_name == $name)
+            | (.preview_urls[0] | https_url) as $url
+            | [$url, (.deployment_urls[0] | https_url // "")] | @tsv' <<< "$result")
+          IFS=$'\t' read -r url deployment_url <<< "$urls"
           printf 'url=%s\ndeployment-url=%s\n' "$url" "$deployment_url" >> "$GITHUB_OUTPUT"
           printf '[Open the approved fork preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
