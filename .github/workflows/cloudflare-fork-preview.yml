@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       pr-comment:
-        description: Update the PR with its approved preview URL; requires pull-requests write.
+        description: Update the PR with approval status and preview history; requires pull-requests write.
         default: false
         type: boolean
     secrets:
@@ -87,6 +87,7 @@ jobs:
       url: ${{ steps.deploy.outputs.url }}
     outputs:
       url: ${{ steps.deploy.outputs.url }}
+      deployment-url: ${{ steps.deploy.outputs.deployment-url }}
     steps:
       - name: Checkout Default Branch
         uses: actions/checkout@v7.0.1
@@ -249,59 +250,34 @@ jobs:
 
           result=$(GITHUB_SHA="$APPROVED_HEAD_SHA" \
             npx --yes --ignore-scripts "cf@$CF_VERSION" previews deploy --prebuilt --preview-name "$PREVIEW_NAME")
-          url=$(jq -er --arg name "$PREVIEW_NAME" '
-            select(.type == "preview" and .preview_name == $name) | .preview_urls[0]
-            | select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"))' <<< "$result")
-          printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          urls=$(jq -er --arg name "$PREVIEW_NAME" '
+            def https_url: select(type == "string" and test("^https://[A-Za-z0-9.-]+/?$"));
+            select(.type == "preview" and .preview_name == $name)
+            | (.preview_urls[0] | https_url) as $url
+            | [$url, ((.deployment_urls[0] | https_url) // (.preview_url | https_url) // "")]
+            | @tsv' <<< "$result")
+          IFS=$'\t' read -r url deployment_url <<< "$urls"
+          printf 'url=%s\ndeployment-url=%s\n' "$url" "$deployment_url" >> "$GITHUB_OUTPUT"
           printf '[Open the approved fork preview](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+
+  request-comment:
+    name: Announce Fork Preview Approval
+    needs: prepare
+    if: inputs.pr-comment && needs.prepare.outputs.artifact-id != ''
+    uses: ./.github/workflows/cloudflare-preview-comment.yml
+    with:
+      fork-pr-number: ${{ needs.prepare.outputs.pr-number }}
+      fork-deployment-result: pending
 
   comment:
     name: Sync Fork Preview Comment
-    needs: [prepare, deploy]
-    if: inputs.pr-comment && needs.deploy.outputs.url != ''
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
-    # Inherit pull-requests: write from the caller. Deploy and prepare reduce it to read.
-    concurrency:
-      group: fork-preview-comment-${{ needs.prepare.outputs.pr-number }}
-      cancel-in-progress: false
-    steps:
-      - name: Update PR Comment
-        uses: actions/github-script@v9.0.0
-        env:
-          PR_NUMBER: ${{ needs.prepare.outputs.pr-number }}
-          PREVIEW_URL: ${{ needs.deploy.outputs.url }}
-        with:
-          script: |
-            const { repository, workflow_run: run } = context.payload;
-            const issue_number = Number(process.env.PR_NUMBER);
-            const url = process.env.PREVIEW_URL;
-            const { head_sha: sha } = run;
-            const repoUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
-            const marker = '<!-- cloudflare-preview -->';
-            const body = [
-              marker,
-              '## Deploying Preview to Cloudflare',
-              '',
-              `### Preview URL: [${url}](${url}) (commit [\`${sha.slice(0, 7)}\`](${repoUrl}/commit/${sha}))`,
-              '',
-              `**Deployment:** Success ✅ · [View logs ↗](${repoUrl}/actions/runs/${context.runId})`,
-            ].join('\n');
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              ...context.repo, issue_number, per_page: 100,
-            });
-            const existing = comments.find(comment =>
-              comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker)
-            );
-            if (existing?.body === body) return;
-
-            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
-            if (pr.state !== 'open' || pr.base.ref !== repository.default_branch ||
-                pr.base.repo.id !== repository.id || pr.head.repo?.id !== run.head_repository?.id ||
-                pr.head.ref !== run.head_branch || pr.head.sha !== sha) return;
-
-            if (existing) {
-              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
-            } else {
-              await github.rest.issues.createComment({ ...context.repo, issue_number, body });
-            }
+    needs: [prepare, deploy, request-comment]
+    if: >-
+      always() && inputs.pr-comment && needs.prepare.outputs.artifact-id != '' &&
+      needs.deploy.result != 'skipped'
+    uses: ./.github/workflows/cloudflare-preview-comment.yml
+    with:
+      fork-pr-number: ${{ needs.prepare.outputs.pr-number }}
+      fork-deployment-result: ${{ needs.deploy.result }}
+      fork-preview-url: ${{ needs.deploy.outputs.url }}
+      fork-deployment-url: ${{ needs.deploy.outputs.deployment-url }}

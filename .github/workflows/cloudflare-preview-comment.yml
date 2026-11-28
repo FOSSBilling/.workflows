@@ -1,0 +1,275 @@
+name: Cloudflare Preview Comment
+
+on:
+  workflow_call:
+    inputs:
+      recorded-artifact-id:
+        type: string
+      build-workflow:
+        type: string
+      preview-artifact-name:
+        type: string
+      pr-base-branch:
+        type: string
+      worker-name:
+        type: string
+      fork-pr-number:
+        type: string
+      fork-deployment-result:
+        type: string
+      fork-preview-url:
+        type: string
+      fork-deployment-url:
+        type: string
+
+jobs:
+  sync:
+    name: Update Preview Comment
+    # Inherit the caller's PR scope so callers can opt in to comments.
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    concurrency:
+      group: ${{ inputs.fork-pr-number && format('fork-preview-comment-{0}', inputs.fork-pr-number) ||
+        format('cloudflare-preview-comment-{0}-{1}-{2}', github.repository, inputs.worker-name, github.event.pull_request.head.ref || github.ref_name) }}
+      cancel-in-progress: false
+      queue: max
+    steps:
+      # Use only API calls and preview metadata. Never check out or execute PR code.
+      - name: Find Preview Build
+        if: inputs.fork-pr-number == ''
+        id: build
+        uses: actions/github-script@v9.0.0
+        env:
+          RECORDED_ARTIFACT_ID: ${{ inputs.recorded-artifact-id }}
+          BUILD_WORKFLOW: ${{ inputs.build-workflow }}
+          PREVIEW_ARTIFACT_NAME: ${{ inputs.preview-artifact-name }}
+          PR_BASE_BRANCH: ${{ inputs.pr-base-branch }}
+        with:
+          script: |
+            const repo = context.repo;
+            const repository = context.payload.repository;
+            const base = process.env.PR_BASE_BRANCH || repository.default_branch;
+            const pr = context.payload.pull_request;
+            const select = (artifactId, runId, sha, numbers) => {
+              core.setOutput('artifact-id', String(artifactId));
+              core.setOutput('run-id', String(runId));
+              core.setOutput('sha', sha);
+              core.setOutput('prs', JSON.stringify(numbers));
+            };
+            if (context.eventName === 'push') {
+              const artifactId = process.env.RECORDED_ARTIFACT_ID;
+              if (!artifactId) throw new Error('Preview metadata artifact is missing');
+              if (!context.ref.startsWith('refs/heads/')) return;
+              const branch = context.ref.slice('refs/heads/'.length);
+              const prs = await github.paginate(github.rest.pulls.list, {
+                ...repo, state: 'open', base, head: `${repo.owner}:${branch}`, per_page: 100,
+              });
+              const numbers = prs.filter(candidate =>
+                candidate.state === 'open' && candidate.base.ref === base &&
+                candidate.head.repo?.full_name === repository.full_name &&
+                candidate.head.ref === branch && candidate.head.sha === context.sha
+              ).map(candidate => candidate.number);
+              if (numbers.length) select(artifactId, context.runId, context.sha, numbers);
+              return;
+            }
+            if (context.eventName !== 'pull_request' || pr?.state !== 'open' || pr.base.ref !== base ||
+                pr.head.repo?.full_name !== repository.full_name) {
+              return;
+            }
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              ...repo, workflow_id: process.env.BUILD_WORKFLOW, event: 'push',
+              branch: pr.head.ref, head_sha: pr.head.sha, per_page: 100,
+            });
+            runs.sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt);
+            for (const run of runs) {
+              if (run.event !== 'push' || run.head_repository?.full_name !== repository.full_name ||
+                  run.head_sha !== pr.head.sha || run.head_branch !== pr.head.ref) continue;
+              const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                ...repo, run_id: run.id, per_page: 100,
+              });
+              const artifactName = process.env.PREVIEW_ARTIFACT_NAME;
+              const prefix = `${artifactName}-attempt-`;
+              // Delayed events must not read a later attempt; comment-only reruns may reuse earlier metadata.
+              const available = artifacts.filter(artifact => !artifact.expired).map(artifact => ({
+                artifact,
+                attempt: artifact.name === artifactName ? 0 :
+                  (artifact.name.startsWith(prefix) ? Number(artifact.name.slice(prefix.length)) : NaN),
+              })).filter(entry => Number.isInteger(entry.attempt) && entry.attempt >= 0 && entry.attempt <= run.run_attempt);
+              available.sort((a, b) => b.attempt - a.attempt);
+              const selected = available[0];
+              if (!selected) continue;
+              select(selected.artifact.id, run.id, run.head_sha, [pr.number]);
+              core.setOutput('attempt', selected.attempt ? String(selected.attempt) : '');
+              return;
+            }
+      - name: Download Preview Links
+        if: steps.build.outputs.run-id
+        uses: actions/download-artifact@v8.0.2
+        with:
+          artifact-ids: ${{ steps.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/preview-links
+          run-id: ${{ steps.build.outputs.run-id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Update PR Comment
+        if: inputs.fork-pr-number != '' || steps.build.outputs.run-id
+        uses: actions/github-script@v9.0.0
+        env:
+          PREVIEW_RUN_ID: ${{ steps.build.outputs.run-id }}
+          PREVIEW_SHA: ${{ steps.build.outputs.sha }}
+          PREVIEW_ATTEMPT: ${{ steps.build.outputs.attempt }}
+          PREVIEW_PRS: ${{ steps.build.outputs.prs }}
+          FORK_PR_NUMBER: ${{ inputs.fork-pr-number }}
+          FORK_DEPLOYMENT_RESULT: ${{ inputs.fork-deployment-result }}
+          FORK_PREVIEW_URL: ${{ inputs.fork-preview-url }}
+          FORK_DEPLOYMENT_URL: ${{ inputs.fork-deployment-url }}
+          PR_BASE_BRANCH: ${{ inputs.pr-base-branch }}
+          WORKER_NAME: ${{ inputs.worker-name }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { repository, workflow_run: run } = context.payload;
+            const fork = process.env.FORK_PR_NUMBER !== '';
+            const base = process.env.PR_BASE_BRANCH || repository.default_branch;
+            const forkNumber = Number(process.env.FORK_PR_NUMBER);
+            if (fork && (context.eventName !== 'workflow_run' || run?.event !== 'pull_request' ||
+                run.conclusion !== 'success' || !run.head_repository?.id || run.head_repository.id === repository.id ||
+                context.ref !== `refs/heads/${base}` || !Number.isSafeInteger(forkNumber) || forkNumber < 1)) {
+              throw new Error('Expected a successful fork PR build on the default branch');
+            }
+            const links = fork ? {
+              sha: run.head_sha,
+              preview: process.env.FORK_PREVIEW_URL,
+              build: process.env.FORK_DEPLOYMENT_URL,
+              deploymentResult: process.env.FORK_DEPLOYMENT_RESULT,
+              // The fork deployment runs once, even if this comment job is rerun.
+              attempt: 1,
+              updatedAt: new Date().toISOString(),
+            } : JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'preview-links/preview-links.json'), 'utf8'));
+            if (!fork && links.sha !== process.env.PREVIEW_SHA) throw new Error('Preview commit does not match the build');
+            if (links.comment === false) return;
+            if (links.worker !== undefined && links.worker !== process.env.WORKER_NAME) {
+              throw new Error('Preview Worker does not match the Cloudflare integration configuration');
+            }
+            const safeUrl = value => {
+              const url = new URL(value);
+              if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid preview URL');
+              return url.href.replaceAll('(', '%28').replaceAll(')', '%29').replaceAll('|', '%7C');
+            };
+            const worker = process.env.WORKER_NAME;
+            const marker = worker ? `<!-- cloudflare-preview:${worker} -->` : '<!-- cloudflare-preview -->';
+            const title = `Deploying Preview to Cloudflare${worker ? ` (${worker})` : ''}`;
+            const runId = fork ? context.runId : process.env.PREVIEW_RUN_ID;
+            const repoUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}`;
+            const runUrl = `${repoUrl}/actions/runs/${runId}`;
+            const buildResult = links.buildResult ?? 'success';
+            const checksResult = links.checksResult ?? 'success';
+            const deploymentResult = links.deploymentResult ?? 'success';
+            const pending = fork && deploymentResult === 'pending';
+            const results = ['success', 'failure', 'skipped', 'cancelled'];
+            if (!results.includes(buildResult) || !results.includes(checksResult) ||
+                (!pending && !results.includes(deploymentResult))) {
+              throw new Error('Invalid preview result');
+            }
+            const success = deploymentResult === 'success';
+            if (success && (buildResult !== 'success' || checksResult !== 'success')) {
+              throw new Error('A successful deployment requires successful build and checks');
+            }
+            const branchUrl = success ? safeUrl(links.preview) : null;
+            const buildUrl = success && (!fork || links.build) ? safeUrl(links.build) : null;
+            const timestamp = links.updatedAt;
+            const updatedAt = timestamp === undefined ? '—' : new Date(timestamp).toISOString();
+            const attempt = links.attempt ?? 1;
+            if (!Number.isInteger(attempt) || attempt < 1) throw new Error('Invalid run attempt');
+            if (process.env.PREVIEW_ATTEMPT && attempt !== Number(process.env.PREVIEW_ATTEMPT)) {
+              throw new Error('Preview attempt does not match its metadata artifact');
+            }
+            const attemptKey = `<!-- cloudflare-preview-run:${runId}:${attempt} -->`;
+            const logsUrl = pending || links.attempt === undefined ? runUrl : `${runUrl}/attempts/${attempt}`;
+            const status = result => ({success: 'Success ✅', failure: 'Failed ❌', skipped: 'Not run ⏭️', cancelled: 'Cancelled ⏹️', pending: 'Waiting for approval ⏳'})[result];
+            const rowFor = (sha, buildUrl, logsUrl, updated = '—', results = {}, key = '') => {
+              const buildStatus = results.build ?? 'success';
+              const checksStatus = results.checks ?? 'success';
+              const deploymentStatus = results.deployment ?? 'success';
+              const state = `**Build:** ${status(buildStatus)}` +
+                (checksStatus === 'success' ? '' : `<br>**Checks:** ${status(checksStatus)}`) +
+                `<br>**Deployment:** ${status(deploymentStatus)}`;
+              const details = deploymentStatus === 'pending' ? 'Review deployment' : 'View logs ↗';
+              return `| ${state} | ${buildUrl ? `[${buildUrl}](${buildUrl})` : '—'} | [\`${sha.slice(0, 7)}\`](${repoUrl}/commit/${sha}) | ${updated} | [${details}](${logsUrl}) ${key} |`;
+            };
+            const latestRow = rowFor(links.sha, buildUrl, safeUrl(logsUrl), updatedAt,
+              {build: buildResult, checks: checksResult, deployment: deploymentResult}, attemptKey);
+            const omittedNotice = 'Older deployments omitted to fit the comment size limit.';
+            const pullRequests = fork ? [forkNumber] : JSON.parse(process.env.PREVIEW_PRS);
+            const waitingStatus = `**Deployment:** ${status('pending')}`;
+            for (const issue_number of pullRequests) {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo, issue_number, per_page: 100,
+              });
+              const existing = comments.find(comment =>
+                comment.user?.login === 'github-actions[bot]' && comment.body?.includes(marker)
+              );
+              const previous = existing?.body || '';
+              const rows = previous.split('\n').filter(line => line.startsWith('| **Build:**') && line.endsWith(' |') &&
+                (!fork || !line.includes(waitingStatus) || line.includes(`${repoUrl}/commit/${links.sha})`)));
+              // Preserve the previous build when migrating from the original bullet-list comment.
+              const legacyBuild = previous.match(/^- \[This build\]\((https:\/\/[^)\s]+)\) · commit `([a-f0-9]{7,40})`$/m);
+              const legacyRun = previous.match(/^- \[CI run and job summaries\]\((https:\/\/[^)\s]+)\)$/m);
+              if (legacyBuild && legacyRun) {
+                rows.push(rowFor(legacyBuild[2], safeUrl(legacyBuild[1]), safeUrl(legacyRun[1])));
+              }
+              const index = rows.findIndex(row => row.includes(attemptKey) ||
+                (buildUrl && !row.includes('<!-- cloudflare-preview-run:') &&
+                 row.includes(`](${buildUrl})`) && row.includes(`](${runUrl})`) && attempt === 1));
+              if (pending && index !== -1 && !rows[index].includes(waitingStatus)) continue;
+              if (index === -1) rows.unshift(latestRow);
+              else rows[index] = latestRow;
+              const rowTime = row => Date.parse(row.split(' | ')[3]) || 0;
+              rows.sort((a, b) => rowTime(b) - rowTime(a));
+              let previewHeader = previous.split('\n').find(line => line.startsWith('### Preview URL: ['));
+              const latestSuccess = rows.find(row => row.includes('**Deployment:** Success ✅'));
+              if (success && (!previewHeader || latestSuccess === latestRow)) {
+                previewHeader = `### Preview URL: [${branchUrl}](${branchUrl}) (commit [\`${links.sha.slice(0, 7)}\`](${repoUrl}/commit/${links.sha}))`;
+              }
+              if (!previewHeader && !success) {
+                const legacyPreview = previous.match(/^(?:- )?\[Latest branch preview\]\((https:\/\/[^)\s]+)\)$/m);
+                if (legacyPreview) {
+                  const url = safeUrl(legacyPreview[1]);
+                  previewHeader = `### Preview URL: [${url}](${url})`;
+                }
+              }
+              let omitted = previous.includes(omittedNotice);
+              const render = () => [
+                marker,
+                `## ${title}`,
+                '',
+                previewHeader || '### No successful preview deployment recorded yet',
+                '',
+                previewHeader ? 'This URL reflects your latest successful Preview deployment.' : 'Build and deployment attempts are listed below.',
+                '',
+                '### Preview Deployments by commit',
+                '',
+                '| Status | Deployment URL | Commit | Updated (UTC) | Details |',
+                '| --- | --- | --- | --- | --- |',
+                ...rows,
+                ...(omitted ? ['', omittedNotice] : []),
+              ].join('\n');
+              let body = render();
+              // Keep the latest builds within GitHub's comment size limit.
+              while (body.length > 60000 && rows.length > 1) {
+                rows.pop();
+                omitted = true;
+                body = render();
+              }
+              if (previous === body) continue;
+              // Recheck after reading comments, immediately before writing.
+              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+              if (pr.state !== 'open' || pr.base.ref !== base || pr.head.sha !== links.sha ||
+                  pr.head.repo?.id !== (fork ? run.head_repository.id : repository.id) ||
+                  (fork && (pr.base.repo.id !== repository.id || pr.head.ref !== run.head_branch))) continue;
+              if (existing) {
+                await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body });
+              } else {
+                await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+              }
+            }
